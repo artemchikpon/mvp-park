@@ -18,6 +18,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
 
@@ -220,16 +221,24 @@ def log_crossing(camera, person_id, age, gender, ts=None) -> bool:
 # трогаем: только отвязываем от неё удаляемые person_id (age/gender на
 # момент пересечения уже сохранены в самой строке события и не теряются).
 
-def reset_persons(db: Session) -> int:
-    """Полностью очищает таблицу persons и возвращает число удалённых строк.
+def reset_persons(db: Session, before: datetime | None = None) -> int:
+    """Очищает галерею persons и возвращает число удалённых строк.
+
+    before=None — удаляются все лица (ручной сброс из API). Иначе — только
+    лица, впервые замеченные раньше before (наивное UTC, как first_seen):
+    ежедневный сброс воркера удаляет вчерашних, не трогая сегодняшних.
 
     История crossing_events не удаляется — у событий только обнуляется
     person_id, чтобы не нарушить внешний ключ.
     """
-    db.query(CrossingEvent).filter(CrossingEvent.person_id.isnot(None)).update(
-        {CrossingEvent.person_id: None}, synchronize_session=False
-    )
-    deleted = db.query(Person).delete(synchronize_session=False)
+    persons = db.query(Person)
+    events = db.query(CrossingEvent).filter(CrossingEvent.person_id.isnot(None))
+    if before is not None:
+        old = (Person.first_seen < before) | Person.first_seen.is_(None)
+        persons = persons.filter(old)
+        events = events.filter(CrossingEvent.person_id.in_(select(Person.id).where(old)))
+    events.update({CrossingEvent.person_id: None}, synchronize_session=False)
+    deleted = persons.delete(synchronize_session=False)
     db.commit()
     return deleted
 

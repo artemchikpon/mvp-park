@@ -9,6 +9,12 @@
 вычитываются из потока (cap.grab), но не превращаются в изображение, не
 сжимаются в JPEG и не отправляются. Читать их нужно обязательно: иначе они
 копились бы в буфере и картинка всё сильнее отставала бы от реальности.
+
+Кадр перед отправкой уменьшается до PRODUCER_MAX_WIDTH пикселей в ширину
+(по умолчанию 1920). Камеры парка дают 3072x1728 (~2 МБ в JPEG), а модель
+всё равно ищет лица на картинке 640x640: полный кадр только нагружал
+producer (сжатие), Redis (память) и воркер (распаковка — 63% времени
+кадра). На записях с камер парка лиц на 1920 находится столько же.
 """
 
 import logging
@@ -29,13 +35,25 @@ from db.models import Camera
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("producer")
 
+# OpenCV по умолчанию распараллеливает resize на все ядра, и потоки пула
+# между кадрами крутятся вхолостую: с уменьшением кадра producer занимал
+# 1.5 ядра вместо 1.0. Параллелизм и так есть — у каждой камеры свой поток.
+cv2.setNumThreads(1)
+
 RELOAD_INTERVAL = 30       # сек между перечитываниями списка камер
-STREAM_MAXLEN = 1000       # сколько последних кадров хранит стрим
+# Сколько последних кадров хранит стрим (общий на все камеры). Воркеры
+# забирают кадр за доли секунды; 300 кадров — ~30 с при двух камерах по
+# 5 кадров/с, ~230 МБ при кадре 1920. Было 1000 полных кадров — до 2 ГБ.
+STREAM_MAXLEN = env_int("PRODUCER_STREAM_MAXLEN", 300)
 RECONNECT_DELAY_S = 3      # пауза перед переподключением к камере
 REDIS_RETRY_DELAY_S = 2    # пауза, если Redis временно недоступен
 
 # Максимум кадров в секунду с одной камеры в Redis. 0 — без ограничения.
 MAX_FPS = env_float("PRODUCER_MAX_FPS", 5.0)
+
+# Ширина кадра, отправляемого в Redis. 0 — не уменьшать.
+MAX_WIDTH = env_int("PRODUCER_MAX_WIDTH", 1920)
+JPEG_QUALITY = env_int("PRODUCER_JPEG_QUALITY", 90)
 
 # Сводка раз в PERF_LOG_INTERVAL с: по каждой камере сколько кадров прочитано
 # (grabbed) и отправлено (sent), сколько стоят retrieve/JPEG/XADD, и сколько
@@ -83,6 +101,21 @@ class FrameRateLimiter:
         return False
 
 
+def shrink(frame, max_width: int | None = None):
+    """Уменьшает кадр до max_width (по умолчанию PRODUCER_MAX_WIDTH) по
+    ширине, пропорции сохраняются.
+
+    INTER_LINEAR, а не INTER_AREA: на кадре 3072 это ~9 мс в одном потоке
+    против ~25 мс, а модель всё равно дальше уменьшает картинку до 640.
+    """
+    if max_width is None:
+        max_width = MAX_WIDTH
+    h, w = frame.shape[:2]
+    if not max_width or w <= max_width:
+        return frame
+    return cv2.resize(frame, (max_width, round(h * max_width / w)), interpolation=cv2.INTER_LINEAR)
+
+
 @dataclass
 class CameraWorker:
     thread: threading.Thread
@@ -91,7 +124,8 @@ class CameraWorker:
 
 
 def stream_camera(camera_id: int, url: str, stop_event: threading.Event) -> None:
-    log.info(f"[cam {camera_id}] Connecting: {url} (max {MAX_FPS:g} fps, 0 = no limit)")
+    log.info(f"[cam {camera_id}] Connecting: {url} (max {MAX_FPS:g} fps, 0 = no limit; "
+             f"width <= {MAX_WIDTH or 'full'}, jpeg q{JPEG_QUALITY})")
     cap = cv2.VideoCapture(url)
     limiter = FrameRateLimiter(MAX_FPS)
 
@@ -115,8 +149,10 @@ def stream_camera(camera_id: int, url: str, stop_event: threading.Event) -> None
             cap = cv2.VideoCapture(url)
             continue
 
+        with stats.measure("resize"):
+            frame = shrink(frame)
         with stats.measure("jpeg"):
-            ok, buf = cv2.imencode(".jpg", frame)
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
         if not ok:
             log.warning(f"[cam {camera_id}] JPEG encode failed")
             continue

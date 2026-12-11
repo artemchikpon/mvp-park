@@ -10,7 +10,7 @@ import logging
 from insightface.app import FaceAnalysis
 
 from recognition import device
-from config import FACE_CPU_THREADS, FACE_DEVICE
+from config import FACE_CPU_THREADS, FACE_DET_SIZE, FACE_DEVICE
 
 log = logging.getLogger("worker")
 
@@ -23,14 +23,14 @@ app = FaceAnalysis(
     sess_options=device.session_options(FACE_CPU_THREADS),
 )
 
-app.prepare(ctx_id=0, det_size=(640, 640))
+app.prepare(ctx_id=0, det_size=(FACE_DET_SIZE, FACE_DET_SIZE))
 
 ACTIVE_DEVICE = device.active_device(
     [m.session.get_providers() for m in app.models.values()]
 )
 _msg = (
     f"InsightFace device: requested={FACE_DEVICE}, active={ACTIVE_DEVICE}, "
-    f"cpu_threads={FACE_CPU_THREADS or 'auto'}, spinning=off"
+    f"cpu_threads={FACE_CPU_THREADS or 'auto'}, spinning=off, det_size={FACE_DET_SIZE}"
 )
 if FACE_DEVICE == "gpu" and ACTIVE_DEVICE != "gpu":
     log.warning(_msg + " — GPU недоступен, модель работает на CPU")

@@ -1,6 +1,13 @@
-"""Обработка одного кадра: лица -> идентификация -> событие пересечения.
+"""Обработка одного кадра: лица -> трек -> идентификация -> событие пересечения.
 
-Несколько реплик воркера читают общий стрим, поэтому cooldown-метки
+Лица кадра сначала связываются с треками (pipeline/tracking.py): один проход
+человека мимо камеры — один трек, и вход по треку засчитывается один раз.
+Если подтверждённый трек похож на недавний трек этой камеры (человек стоит у
+ворот и то отворачивается, то поворачивается), вход не считается — память
+треков. Галерея persons и cooldown дальше отсекают повторный вход того же
+человека позже.
+
+Несколько реплик воркера читают общий стрим, поэтому треки и cooldown-метки
 ("этого человека на этой камере уже посчитали") хранятся в Redis.
 """
 
@@ -14,6 +21,7 @@ import numpy as np
 import redis
 
 from pipeline import camera_cache
+from pipeline import tracking
 import redis_conn
 from core import perf
 from core.redis_keys import CROSSING_COOLDOWN_PREFIX
@@ -86,13 +94,18 @@ def _decode_frame(data: dict) -> np.ndarray | None:
 COUNTED, SKIPPED, FAILED = "counted", "skipped", "failed"
 
 
-def _count_face(camera: camera_cache.CameraInfo, face) -> str:
-    """Пытается засчитать одно лицо.
+def _count_face(camera: camera_cache.CameraInfo, face, embedding=None) -> str:
+    """Пытается засчитать одно лицо (вход по треку).
+
+    embedding — вектор для поиска в галерее; по умолчанию вектор лица этого
+    кадра, при трекинге — лучшее (самое крупное и чёткое) лицо трека.
 
     COUNTED — событие записано; SKIPPED — сотрудник или сработал cooldown;
     FAILED — БД не приняла событие (cooldown снят для повторной попытки).
     """
-    res = storage.identify(face.embedding, face)
+    if embedding is None:
+        embedding = face.embedding
+    res = storage.identify(embedding, face)
     if res is None:  # сотрудник
         log.debug("Лицо сотрудника — пропускаем")
         stats.count("employees_seen")
@@ -124,14 +137,29 @@ def _count_face(camera: camera_cache.CameraInfo, face) -> str:
     return FAILED
 
 
-def _queue_wait_s(message_id: bytes) -> float | None:
-    """Сколько кадр ждал в очереди: ID сообщения Redis Stream начинается с
-    времени добавления в миллисекундах ("1791804601170-0")."""
+def _added_at(message_id: bytes) -> float | None:
+    """Когда producer отправил кадр (unix-время, с): ID сообщения Redis
+    Stream начинается с времени добавления в миллисекундах
+    ("1791804601170-0")."""
     try:
-        added_ms = int(message_id.split(b"-", 1)[0])
+        return int(message_id.split(b"-", 1)[0]) / 1000
     except (ValueError, AttributeError):
         return None
-    return max(time.time() - added_ms / 1000, 0.0)
+
+
+def _queue_wait_s(message_id: bytes) -> float | None:
+    """Сколько кадр ждал в очереди."""
+    added = _added_at(message_id)
+    return None if added is None else max(time.time() - added, 0.0)
+
+
+def _detection(face) -> tracking.Detection:
+    score = getattr(face, "det_score", None)
+    return tracking.Detection(
+        bbox=tuple(float(x) for x in face.bbox),
+        embedding=face.embedding,
+        score=1.0 if score is None else float(score),
+    )
 
 
 def process_frame(message_id: bytes, data: dict) -> None:
@@ -155,15 +183,42 @@ def process_frame(message_id: bytes, data: dict) -> None:
     with stats.measure("decode"):
         frame = _decode_frame(data)
     with stats.measure("model"):
-        faces = extract_faces(frame)
-
-    outcomes = Counter(_count_face(camera, f) for f in faces if f.embedding is not None)
+        faces = [f for f in extract_faces(frame) if f.embedding is not None]
 
     stats.count("frames")
     stats.count("faces", len(faces))
-    stats.observe("frame_total", time.monotonic() - started)
+    if not faces:
+        # Пустые кадры не пишем в лог: при 5 кадрах/с с камеры это сотни
+        # строк в минуту. Сводка по кадрам — в отчёте [perf worker ...].
+        stats.observe("frame_total", time.monotonic() - started)
+        return
 
+    ts = _added_at(message_id) or time.time()
+    try:
+        with stats.measure("tracking"):
+            with tracking.camera_tracks(camera.id) as state:
+                assignments = tracking.update_tracks(state, [_detection(f) for f in faces], ts)
+                tracking.apply_memory(camera.id, assignments, ts)
+    except tracking.TrackLockTimeout as e:
+        log.warning(f"Cam {camera_id}: {e}, кадр пропущен")
+        return
+
+    outcomes = Counter()
+    new_tracks = sum(1 for a in assignments if a.track.hits == 1)
+    repeats = sum(1 for a in assignments if a.repeat)
+    stats.count("tracks_new", new_tracks)
+    stats.count("tracks_repeat", repeats)
+    for face, a in zip(faces, assignments):
+        if not a.confirmed:
+            continue
+        outcome = _count_face(camera, face, a.track.best_emb)
+        if outcome == FAILED:
+            tracking.unmark_counted(camera.id, a.track.id)
+        outcomes[outcome] += 1
+
+    stats.observe("frame_total", time.monotonic() - started)
     log.info(
         f"Cam {camera_id} ({camera.direction}) | faces={len(faces)} "
-        f"| counted={outcomes[COUNTED]} | cooldown_skipped={outcomes[SKIPPED]}"
+        f"| tracks={','.join(str(a.track.id) for a in assignments)} (new {new_tracks}) "
+        f"| counted={outcomes[COUNTED]} | repeat={repeats} | skipped={outcomes[SKIPPED]}"
     )

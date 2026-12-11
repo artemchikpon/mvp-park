@@ -27,7 +27,7 @@ pytest -v
 | `test_api_cameras_settings_persons.py` | CRUD камер, настройки парка, список/счётчик/ручной сброс (`POST /persons/reset`) уникальных лиц — через `TestClient` |
 | `test_api_employees.py` | Роутер `/employees`: список, удаление, `sync`/`add` через Redis-очередь (успех, ошибка воркера → 422/500/502, таймаут → 504) и обработка этих задач на стороне воркера (`employee_jobs`) |
 | `test_employee_sync.py` | Синхронизация с HR: добавление/обновление по `external_id`, подсчёт skipped/errors, тексты ошибок, на которые опирается API |
-| `test_worker.py` | Cooldown-дедупликация пересечений (`crossings`), кэш камер (`camera_cache`), сквозная обработка кадра `process_frame` (кадр из Redis → событие в БД), ежедневный сброс `persons` (`persons_reset`, Redis-лок против двойного удаления двумя репликами) |
+| `test_worker.py` | Cooldown-дедупликация пересечений (`crossings`), кэш камер (`camera_cache`), сквозная обработка кадра `process_frame` (кадр из Redis → событие в БД), ежедневный сброс `persons` (`persons_reset`, Redis-лок против двойного удаления двумя репликами, догоняющий сброс при запуске воркера) |
 | `test_producer.py` | Управление потоками камер: старт новых, остановка удалённых, перезапуск при смене URL или падении потока |
 | `test_face_storage.py` | Сопоставление лиц по cosine similarity, фильтрация сотрудников, выбор лучшего совпадения при нескольких похожих |
 | `test_schemas.py` | Pydantic-валидаторы (`CameraCreate`, `ParkSettingsUpdate`) |
