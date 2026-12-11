@@ -200,7 +200,8 @@ def test_process_entry_respects_cooldown_for_repeated_face(db_session, monkeypat
     crossings.process_frame(b"1000-0", entry)
     crossings.process_frame(b"1200-0", entry)
     # Через 10 с (трек уже закрыт) тот же человек снова в кадре: новый трек,
-    # но галерея узнала его (id 7) — cooldown 60 с, второй вход не считаем.
+    # но его узнаёт память треков (или галерея: id 7 + cooldown 60 с) —
+    # второй вход не считаем.
     crossings.process_frame(b"11000-0", entry)
     crossings.process_frame(b"11200-0", entry)
 

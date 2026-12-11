@@ -2,8 +2,10 @@
 
 Лица кадра сначала связываются с треками (pipeline/tracking.py): один проход
 человека мимо камеры — один трек, и вход по треку засчитывается один раз.
-Галерея persons и cooldown дальше отсекают повторный вход того же человека
-в новом треке (отошёл и вернулся в кадр).
+Если подтверждённый трек похож на недавний трек этой камеры (человек стоит у
+ворот и то отворачивается, то поворачивается), вход не считается — память
+треков. Галерея persons и cooldown дальше отсекают повторный вход того же
+человека позже.
 
 Несколько реплик воркера читают общий стрим, поэтому треки и cooldown-метки
 ("этого человека на этой камере уже посчитали") хранятся в Redis.
@@ -196,13 +198,16 @@ def process_frame(message_id: bytes, data: dict) -> None:
         with stats.measure("tracking"):
             with tracking.camera_tracks(camera.id) as state:
                 assignments = tracking.update_tracks(state, [_detection(f) for f in faces], ts)
+                tracking.apply_memory(camera.id, assignments, ts)
     except tracking.TrackLockTimeout as e:
         log.warning(f"Cam {camera_id}: {e}, кадр пропущен")
         return
 
     outcomes = Counter()
     new_tracks = sum(1 for a in assignments if a.track.hits == 1)
+    repeats = sum(1 for a in assignments if a.repeat)
     stats.count("tracks_new", new_tracks)
+    stats.count("tracks_repeat", repeats)
     for face, a in zip(faces, assignments):
         if not a.confirmed:
             continue
@@ -215,5 +220,5 @@ def process_frame(message_id: bytes, data: dict) -> None:
     log.info(
         f"Cam {camera_id} ({camera.direction}) | faces={len(faces)} "
         f"| tracks={','.join(str(a.track.id) for a in assignments)} (new {new_tracks}) "
-        f"| counted={outcomes[COUNTED]} | skipped={outcomes[SKIPPED]}"
+        f"| counted={outcomes[COUNTED]} | repeat={repeats} | skipped={outcomes[SKIPPED]}"
     )

@@ -166,3 +166,70 @@ def test_unmark_counted_allows_retry():
     with tracking.camera_tracks(5) as state:
         (a,) = update_tracks(state, [Detection(_box(110), _emb())], ts=0.2, min_hits=1)
     assert a.confirmed
+
+
+# ── память недавних треков ───────────────────────────────────────────────────
+
+def _pass(camera_id, emb_of_frame, t0, frames=3, x=100, **memory):
+    """Человек в кадре frames кадров подряд; возвращает Assignment последнего кадра,
+    на котором трек подтвердился (или None)."""
+    confirmed = None
+    for i in range(frames):
+        with tracking.camera_tracks(camera_id) as state:
+            (a,) = update_tracks(state, [Detection(_box(x + 10 * i), emb_of_frame())], ts=t0 + 0.2 * i)
+            tracking.apply_memory(camera_id, [a], t0 + 0.2 * i, **memory)
+        if a.confirmed or a.repeat:
+            confirmed = a
+    return confirmed
+
+
+def test_person_returning_soon_is_a_repeat_not_a_new_entry():
+    guard = _emb()
+    first = _pass(1, lambda: _close(guard), t0=0.0, memory_s=120, similarity=0.55)
+    assert first.confirmed and not first.repeat
+    # отвернулся на 30 с (трек закрылся) и снова лицом к камере — новый трек, но не вход
+    again = _pass(1, lambda: _close(guard), t0=30.0, memory_s=120, similarity=0.55)
+    assert again.track.id != first.track.id
+    assert again.repeat and not again.confirmed
+
+
+def test_other_person_is_not_a_repeat():
+    guard, visitor = _emb(), _emb()
+    _pass(1, lambda: _close(guard), t0=0.0, memory_s=120, similarity=0.55)
+    visit = _pass(1, lambda: _close(visitor), t0=30.0, x=900, memory_s=120, similarity=0.55)
+    assert visit.confirmed and not visit.repeat
+
+
+def test_memory_forgets_after_window():
+    guard = _emb()
+    _pass(1, lambda: _close(guard), t0=0.0, memory_s=60, similarity=0.55)
+    later = _pass(1, lambda: _close(guard), t0=200.0, memory_s=60, similarity=0.55)
+    assert later.confirmed and not later.repeat
+
+
+def test_memory_is_per_camera():
+    guard = _emb()
+    _pass(1, lambda: _close(guard), t0=0.0, memory_s=120, similarity=0.55)
+    other_cam = _pass(2, lambda: _close(guard), t0=30.0, memory_s=120, similarity=0.55)
+    assert other_cam.confirmed  # вход и выход — разные события
+
+
+def test_memory_disabled():
+    guard = _emb()
+    _pass(1, lambda: _close(guard), t0=0.0, memory_s=0)
+    again = _pass(1, lambda: _close(guard), t0=30.0, memory_s=0)
+    assert again.confirmed
+
+
+def test_memory_keeps_limited_embeddings(fake_redis):
+    guard = _emb()
+    _pass(1, lambda: _close(guard), t0=0.0, frames=40, memory_s=120, similarity=0.55, keep=10)
+    assert fake_redis.llen(tracking._emb_key(1, 1)) == 10
+
+
+def test_track_ids_continue_after_state_expired(fake_redis):
+    _pass(1, _emb, t0=0.0)
+    fake_redis.delete(tracking._state_key(1))  # камера долго без людей — треки истекли
+    with tracking.camera_tracks(1) as state:
+        (a,) = update_tracks(state, [Detection(_box(100), _emb())], ts=100.0)
+    assert a.track.id == 2  # не 1: иначе новый трек получил бы чужую память

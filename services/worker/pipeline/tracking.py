@@ -14,6 +14,13 @@
 засчитывается один раз на трек, когда лицо замечено в TRACK_MIN_HITS
 кадрах: одиночные ложные срабатывания детектора не считаются.
 
+Память недавних треков (apply_memory): человек, который долго стоит у
+камеры (охрана у ворот), отворачивается больше чем на TRACK_MAX_GAP_S и
+снова поворачивается — это новый трек. Подтверждённый новый трек не
+считается входом, если его лица похожи на лица трека, который камера видела
+за последние TRACK_MEMORY_S секунд (на записи с выхода: 29 -> 10 входов,
+посетители не потерялись).
+
 Кадры одной камеры могут обрабатывать разные реплики воркера (GPU и
 CPU-подстраховка), поэтому треки лежат в Redis и меняются под блокировкой
 на камеру. Время кадра берётся из ID сообщения Redis Stream (момент, когда
@@ -35,9 +42,13 @@ import redis
 
 import redis_conn
 from config import (
-    TRACK_MAX_DISTANCE, TRACK_MAX_GAP_S, TRACK_MIN_HITS, TRACK_SIMILARITY,
+    TRACK_MAX_DISTANCE, TRACK_MAX_GAP_S, TRACK_MEMORY_EMBEDDINGS, TRACK_MEMORY_S,
+    TRACK_MEMORY_SIMILARITY, TRACK_MIN_HITS, TRACK_SIMILARITY,
 )
-from core.redis_keys import FACE_TRACKS_LOCK_PREFIX, FACE_TRACKS_PREFIX
+from core.redis_keys import (
+    FACE_TRACK_EMB_PREFIX, FACE_TRACK_RECENT_PREFIX, FACE_TRACKS_LOCK_PREFIX,
+    FACE_TRACKS_PREFIX, FACE_TRACKS_SEQ_PREFIX,
+)
 
 log = logging.getLogger("worker")
 
@@ -119,7 +130,8 @@ class Detection:
 @dataclass
 class Assignment:
     track: Track
-    confirmed: bool  # трек только что набрал TRACK_MIN_HITS — пора считать вход
+    confirmed: bool          # трек только что набрал TRACK_MIN_HITS — пора считать вход
+    repeat: bool = False     # ...но это человек из недавнего трека (apply_memory) — не считаем
 
 
 def _center_width(bbox) -> tuple[float, float, float]:
@@ -202,10 +214,17 @@ def _lock_key(camera_id: int) -> str:
     return f"{FACE_TRACKS_LOCK_PREFIX}:{camera_id}"
 
 
+def _seq_key(camera_id: int) -> str:
+    return f"{FACE_TRACKS_SEQ_PREFIX}:{camera_id}"
+
+
 def load_state(camera_id: int) -> TrackState:
     raw = redis_conn.r.get(_state_key(camera_id))
     if not raw:
-        return TrackState()
+        # Треки истекли (камера долго без людей), но номера продолжаются:
+        # по номеру трека в Redis лежит его память (apply_memory).
+        seq = redis_conn.r.get(_seq_key(camera_id))
+        return TrackState(next_id=int(seq) + 1 if seq else 1)
     d = json.loads(raw)
     return TrackState(next_id=d["next_id"], tracks=[Track.from_dict(t) for t in d["tracks"]])
 
@@ -215,7 +234,73 @@ def save_state(camera_id: int, state: TrackState) -> None:
                           "tracks": [t.to_dict() for t in state.tracks]})
     # Камера без людей: треки сами исчезнут из Redis.
     ttl = max(int(TRACK_MAX_GAP_S * 2) + 10, 10)
-    redis_conn.r.set(_state_key(camera_id), payload, ex=ttl)
+    with redis_conn.r.pipeline(transaction=False) as pipe:
+        pipe.set(_state_key(camera_id), payload, ex=ttl)
+        pipe.set(_seq_key(camera_id), state.next_id - 1)
+        pipe.execute()
+
+
+# ── память недавних треков ───────────────────────────────────────────────────
+
+def _recent_key(camera_id: int) -> str:
+    return f"{FACE_TRACK_RECENT_PREFIX}:{camera_id}"
+
+
+def _emb_key(camera_id: int, track_id: int) -> str:
+    return f"{FACE_TRACK_EMB_PREFIX}:{camera_id}:{track_id}"
+
+
+def _is_repeat(camera_id: int, track: Track, ts: float, memory_s: float, similarity: float) -> bool:
+    """Похож ли трек на другой трек камеры за последние memory_s секунд."""
+    r = redis_conn.r
+    own = np.stack(track.embs)
+    for raw_id in r.zrangebyscore(_recent_key(camera_id), ts - memory_s, "+inf"):
+        other_id = int(raw_id)
+        if other_id == track.id:
+            continue
+        rows = r.lrange(_emb_key(camera_id, other_id), 0, -1)
+        if not rows:
+            continue
+        other = np.stack([np.frombuffer(x, dtype=np.float16).astype(np.float32) for x in rows])
+        if float((own @ other.T).max()) >= similarity:
+            return True
+    return False
+
+
+def apply_memory(camera_id: int, assignments: list[Assignment], ts: float,
+                 memory_s: float = TRACK_MEMORY_S,
+                 similarity: float = TRACK_MEMORY_SIMILARITY,
+                 keep: int = TRACK_MEMORY_EMBEDDINGS) -> None:
+    """Отмечает repeat у подтверждённых треков, похожих на недавние, и
+    запоминает лица подтверждённых треков. Вызывать под camera_tracks().
+
+    Хранится только в Redis: список векторов (float16) на трек и zset
+    "трек -> когда видели последний раз"; всё старше memory_s удаляется.
+    """
+    if memory_s <= 0:
+        return
+    r = redis_conn.r
+    recent = _recent_key(camera_id)
+    r.zremrangebyscore(recent, "-inf", f"({ts - memory_s}")
+
+    with r.pipeline(transaction=False) as pipe:
+        for a in assignments:
+            track = a.track
+            if a.confirmed:
+                if _is_repeat(camera_id, track, ts, memory_s, similarity):
+                    a.confirmed, a.repeat = False, True
+                new = track.embs          # все накопленные лица трека
+            elif track.counted:
+                new = track.embs[-1:]     # трек уже в памяти — добавляем свежее лицо
+            else:
+                continue                  # ещё не подтверждён (возможно, ложное срабатывание)
+            key = _emb_key(camera_id, track.id)
+            pipe.rpush(key, *[np.asarray(e, dtype=np.float16).tobytes() for e in new])
+            pipe.ltrim(key, -keep, -1)
+            pipe.expire(key, int(memory_s + TRACK_MAX_GAP_S) + 10)
+            pipe.zadd(recent, {str(track.id): track.last_ts})
+        pipe.expire(recent, int(memory_s + TRACK_MAX_GAP_S) + 10)
+        pipe.execute()
 
 
 def _release(key: str, token: str) -> None:

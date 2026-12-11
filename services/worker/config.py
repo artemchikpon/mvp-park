@@ -32,6 +32,17 @@ TRACK_MAX_DISTANCE = env_float("TRACK_MAX_DISTANCE", 2.5)
 TRACK_SIMILARITY = env_float("TRACK_SIMILARITY", 0.4)
 TRACK_MIN_HITS = env_int("TRACK_MIN_HITS", 2)
 
+# Память недавних треков: человек, который долго стоит у камеры (охрана у
+# ворот), отворачивается и снова поворачивается — каждый раз новый трек.
+# Новый трек не считается, если его лица похожи (>= TRACK_MEMORY_SIMILARITY)
+# хотя бы на одно лицо трека, который камера видела за последние
+# TRACK_MEMORY_S секунд. Сравнение идёт с десятками ракурсов (до
+# TRACK_MEMORY_EMBEDDINGS векторов на трек), поэтому надёжнее одиночного
+# сравнения в галерее persons. TRACK_MEMORY_S=0 — память выключена.
+TRACK_MEMORY_S = env_float("TRACK_MEMORY_S", 120.0)
+TRACK_MEMORY_SIMILARITY = env_float("TRACK_MEMORY_SIMILARITY", 0.55)
+TRACK_MEMORY_EMBEDDINGS = env_int("TRACK_MEMORY_EMBEDDINGS", 30)
+
 # Сколько секунд не считаем повторно одного и того же человека на одной
 # и той же камере, если галерея persons узнала его в новом треке (например,
 # отошёл и вернулся в кадр).
