@@ -76,6 +76,11 @@ OVERFLOW_IDLE_SLEEP_S = 0.5
 # Потоки в любом случае засыпают между кадрами (см. device.session_options).
 FACE_CPU_THREADS = env_int("FACE_CPU_THREADS", 0)
 
+# FACE_DET_SIZE: на картинке какого размера (N x N) детектор ищет лица.
+# Больше — находит мелкие лица, но модель считает дольше (1280 — примерно в
+# 4 раза дольше 640). Кратно 32.
+FACE_DET_SIZE = env_int("FACE_DET_SIZE", 640)
+
 if FACE_DEVICE not in ("cpu", "gpu"):
     raise ValueError(f"FACE_DEVICE должен быть cpu или gpu, получено: {FACE_DEVICE!r}")
 if WORKER_ROLE not in ("primary", "overflow"):
@@ -84,6 +89,8 @@ if TRACK_MIN_GROWTH < 1.0:
     raise ValueError(f"TRACK_MIN_GROWTH должен быть >= 1.0, получено: {TRACK_MIN_GROWTH}")
 if TRACK_MIN_HITS < 1:
     raise ValueError(f"TRACK_MIN_HITS должен быть >= 1, получено: {TRACK_MIN_HITS}")
+if FACE_DET_SIZE < 160 or FACE_DET_SIZE % 32:
+    raise ValueError(f"FACE_DET_SIZE должен быть кратен 32 и не меньше 160, получено: {FACE_DET_SIZE}")
 if FACE_CPU_THREADS < 0:
     raise ValueError(f"FACE_CPU_THREADS должен быть >= 0, получено: {FACE_CPU_THREADS}")
 

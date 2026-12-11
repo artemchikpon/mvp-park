@@ -189,3 +189,57 @@ def test_stream_camera_sends_5fps_and_reads_every_frame(monkeypatch):
     assert cap.retrieves == sent            # изображение собиралось только для отправленных
     _, fields = fr.xrange(producer.FRAMES_STREAM, count=1)[0]
     assert fields[b"camera_id"] == b"7"
+
+
+# ── уменьшение кадра перед отправкой ─────────────────────────────────────────
+
+def test_shrink_keeps_aspect_ratio():
+    import numpy as np
+    out = producer.shrink(np.zeros((1728, 3072, 3), np.uint8), 1920)
+    assert out.shape == (1080, 1920, 3)
+    out = producer.shrink(np.zeros((2048, 3072, 3), np.uint8), 1920)  # камера выхода 3:2
+    assert out.shape == (1280, 1920, 3)
+
+
+def test_shrink_never_upscales_and_zero_disables():
+    import numpy as np
+    small = np.zeros((720, 1280, 3), np.uint8)
+    assert producer.shrink(small, 1920) is small
+    big = np.zeros((1728, 3072, 3), np.uint8)
+    assert producer.shrink(big, 0) is big
+
+
+def test_stream_camera_sends_shrunk_frames_and_trims_stream(monkeypatch):
+    import cv2
+    import fakeredis
+    import numpy as np
+
+    class _BigCapture(_FakeCapture):
+        def retrieve(self):
+            self.retrieves += 1
+            return True, np.zeros((1728, 3072, 3), dtype=np.uint8)
+
+    clock = _Clock()
+    stop = threading.Event()
+    cap = _BigCapture(clock, stop, fps=25, max_frames=250)
+    fr = fakeredis.FakeRedis()
+    monkeypatch.setattr(producer, "r", fr)
+    monkeypatch.setattr(producer, "MAX_FPS", 5.0)
+    monkeypatch.setattr(producer, "MAX_WIDTH", 1920)
+    monkeypatch.setattr(producer, "STREAM_MAXLEN", 20)
+    monkeypatch.setattr(producer.time, "monotonic", clock)
+    monkeypatch.setattr(producer.cv2, "VideoCapture", lambda url: cap)
+    real_limiter = producer.FrameRateLimiter
+    monkeypatch.setattr(producer, "FrameRateLimiter", lambda fps: real_limiter(fps, clock=clock))
+
+    producer.stream_camera(3, "rtsp://fake", stop)
+
+    assert fr.xlen(producer.FRAMES_STREAM) <= 20 + 1   # MAXLEN ~ (приблизительная обрезка)
+    _, fields = fr.xrange(producer.FRAMES_STREAM, count=1)[0]
+    frame = cv2.imdecode(np.frombuffer(fields[b"frame"], np.uint8), cv2.IMREAD_COLOR)
+    assert frame.shape == (1080, 1920, 3)
+
+
+def test_opencv_runs_single_threaded_in_producer():
+    """Пул потоков OpenCV крутился вхолостую между кадрами (+0.5 ядра)."""
+    assert producer.cv2.getNumThreads() == 1

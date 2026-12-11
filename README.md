@@ -138,10 +138,14 @@ DATABASE_URL=postgresql://face:face@localhost:5432/face_db python scripts/seed_d
 | `HR_EMPLOYEES_PAGE_LIMIT` | worker | `100` | размер страницы HR API |
 | `PERF_LOG_INTERVAL` | worker, producer | `30` | раз в N секунд писать в лог сводку `[perf ...]`: время шагов, CPU процесса, кадры/с; `0` — выключить |
 | `FACE_DEVICE` | worker | `cpu` | где считать InsightFace: `cpu` или `gpu` (CUDA; без GPU сам откатывается на CPU) |
+| `FACE_DET_SIZE` | worker | `640` | на картинке какого размера (N×N) детектор ищет лица; `1280` находит более мелкие лица, но модель считает в ~4 раза дольше (на записях с камер парка подсчёт не улучшил) |
 | `FACE_CPU_THREADS` | worker | `0` | потоков CPU на одну модель InsightFace; `0` — решает onnxruntime. Потоки засыпают между кадрами (spinning выключен), поэтому простаивающий воркер не грузит CPU |
 | `WORKER_ROLE` | worker | `primary` | `overflow` — подстраховка: берёт кадры, только если очередь копится |
 | `OVERFLOW_MIN_BACKLOG` | worker | `10` | с какой очереди (невыданных кадров) подключается `overflow` |
 | `PRODUCER_MAX_FPS` | producer | `5` | максимум кадров в секунду с одной камеры в Redis; `0` — без ограничения |
+| `PRODUCER_MAX_WIDTH` | producer | `1920` | кадр уменьшается до этой ширины перед отправкой в Redis (камеры дают 3072 — лиц на 1920 находится столько же, а распаковка у воркера в 2,5 раза быстрее); `0` — не уменьшать |
+| `PRODUCER_JPEG_QUALITY` | producer | `90` | качество JPEG кадра в Redis |
+| `PRODUCER_STREAM_MAXLEN` | producer | `300` | сколько последних кадров хранит Redis (на все камеры; ~30 с при двух камерах) |
 | `TRACK_MAX_GAP_S` | worker | `5` | сколько секунд трек ждёт следующего кадра с лицом, потом закрывается |
 | `TRACK_MAX_DISTANCE` | worker | `2.5` | лицо продолжает трек, если оно не дальше N ширин лица от прошлого положения… |
 | `TRACK_SIMILARITY` | worker | `0.4` | …или похоже на лица трека не меньше чем на столько |
@@ -209,7 +213,7 @@ docker compose logs -f worker producer | grep perf
   `queue_wait` — сколько кадр ждал в очереди (растёт, если воркеры не
   успевают);
 - producer: по каждой камере `grabbed` (прочитано из потока) и `sent`
-  (отправлено в Redis) в секунду, время `retrieve`, `jpeg`, `xadd`.
+  (отправлено в Redis) в секунду, время `retrieve`, `resize`, `jpeg`, `xadd`.
 
 ## Распознавание на видеокарте (GPU / CPU)
 
