@@ -33,6 +33,14 @@ def fake_redis(monkeypatch):
     return fr
 
 
+@pytest.fixture(autouse=True)
+def no_growth_check(monkeypatch):
+    """Большинство тестов про трекинг/подсчёт, а не про рост лица: проверку
+    роста (TRACK_MIN_GROWTH) выключаем; тесты роста включают её явно."""
+    from pipeline import tracking
+    monkeypatch.setattr(tracking, "TRACK_MIN_GROWTH", 1.0)
+
+
 # ── update_tracks ────────────────────────────────────────────────────────────
 
 def test_track_confirmed_once_after_min_hits():
@@ -233,3 +241,57 @@ def test_track_ids_continue_after_state_expired(fake_redis):
     with tracking.camera_tracks(1) as state:
         (a,) = update_tracks(state, [Detection(_box(100), _emb())], ts=100.0)
     assert a.track.id == 2  # не 1: иначе новый трек получил бы чужую память
+
+
+# ── рост лица: человек подошёл к камере ──────────────────────────────────────
+
+def test_track_counted_only_after_face_grew():
+    """Человек идёт к камере: лицо 40 -> 48 -> 56 px. Засчитываем, когда
+    выросло в 1.3 раза (на третьем кадре), а не просто на втором."""
+    state, person = TrackState(), _emb()
+    confirmed = []
+    for i, w in enumerate((40, 48, 56, 64)):
+        (a,) = update_tracks(state, [Detection(_box(100, w=w), _close(person))], ts=i * 0.2,
+                             min_hits=2, min_growth=1.3)
+        confirmed.append(a.confirmed)
+    assert confirmed == [False, False, True, False]
+
+
+def test_person_standing_still_is_not_counted():
+    """Охрана у ворот: лицо в кадре долго, но его размер не меняется."""
+    state, guard = TrackState(), _emb()
+    for i in range(50):
+        (a,) = update_tracks(state, [Detection(_box(100 + (i % 3), w=90 + (i % 5)), _close(guard))],
+                             ts=i * 0.2, min_growth=1.3)
+        assert not a.confirmed
+
+
+def test_person_walking_away_is_not_counted():
+    """Уходит спиной: "лицо" (затылок) только уменьшается."""
+    state = TrackState()
+    for i, w in enumerate((90, 80, 70, 60, 50)):
+        (a,) = update_tracks(state, [Detection(_box(100, w=w), _emb())], ts=i * 0.2, min_growth=1.3)
+        assert not a.confirmed
+
+
+def test_growth_1_disables_check():
+    state, person = TrackState(), _emb()
+    update_tracks(state, [Detection(_box(100, w=80), _close(person))], ts=0.0, min_growth=1.0)
+    (a,) = update_tracks(state, [Detection(_box(110, w=80), _close(person))], ts=0.2, min_growth=1.0)
+    assert a.confirmed
+
+
+def test_growth_survives_redis_roundtrip():
+    with tracking.camera_tracks(9) as state:
+        update_tracks(state, [Detection(_box(100, w=40), _emb())], ts=0.0)
+        update_tracks(state, [Detection(_box(110, w=60), _emb())], ts=0.2)
+    (t,) = tracking.load_state(9).tracks
+    assert t.first_width == 40 and t.max_width == 60 and t.growth == 1.5
+
+
+def test_default_growth_comes_from_config(monkeypatch):
+    monkeypatch.setattr(tracking, "TRACK_MIN_GROWTH", 1.3)
+    state, person = TrackState(), _emb()
+    update_tracks(state, [Detection(_box(100, w=80), _close(person))], ts=0.0)
+    (a,) = update_tracks(state, [Detection(_box(110, w=80), _close(person))], ts=0.2)
+    assert not a.confirmed  # не вырос — по умолчанию из настроек не считаем

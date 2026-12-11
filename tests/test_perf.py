@@ -108,6 +108,8 @@ def test_worker_process_frame_records_stages(db_session, monkeypatch):
         det_score = 0.9
 
     monkeypatch.setattr(crossings, "extract_faces", lambda frame: [_Face()])
+    from pipeline import tracking
+    monkeypatch.setattr(tracking, "TRACK_MIN_GROWTH", 1.0)  # лицо в тесте не растёт
     monkeypatch.setattr(crossings, "stats", perf.PerfStats("w"))
     import fakeredis
     import redis_conn

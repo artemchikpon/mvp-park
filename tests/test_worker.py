@@ -34,6 +34,14 @@ def fake_redis(monkeypatch):
     return fr
 
 
+@pytest.fixture(autouse=True)
+def no_growth_check(monkeypatch):
+    """Большинство тестов про трекинг/подсчёт, а не про рост лица: проверку
+    роста (TRACK_MIN_GROWTH) выключаем; тесты роста включают её явно."""
+    from pipeline import tracking
+    monkeypatch.setattr(tracking, "TRACK_MIN_GROWTH", 1.0)
+
+
 # ── cooldown dedup (already_counted_recently) ──────────────────────────────
 
 def test_first_sighting_is_not_deduped():
@@ -293,3 +301,33 @@ def test_run_persons_reset_once_releases_lock_on_error(db_session, monkeypatch):
     today = datetime.now(tz).date().isoformat()
     lock_key = persons_reset.lock_key_for(today)
     assert redis_conn.r.exists(lock_key) == 0
+
+
+def test_visitor_approaching_counted_guard_standing_not(db_session, monkeypatch):
+    """Сквозной сценарий с включённой проверкой роста: посетитель идёт к
+    камере (лицо растёт) — вход; охранник стоит у ворот — не вход."""
+    from pipeline import tracking
+    monkeypatch.setattr(tracking, "TRACK_MIN_GROWTH", 1.3)
+    cam = Camera(name="A", url="rtsp://a", direction="out")
+    db_session.add(cam)
+    db_session.commit()
+    camera_cache.reload_cameras()
+
+    rng = np.random.default_rng(1)
+    guard_emb = rng.normal(size=512).astype(np.float32)
+    current = {}
+    monkeypatch.setattr(crossings, "extract_faces", lambda frame: current["faces"])
+    ids = iter(range(1, 100))
+    monkeypatch.setattr(crossings.storage, "identify",
+                        lambda emb, face: {"id": next(ids), "new": True, "age": 25, "gender": 1})
+
+    entry = {b"camera_id": str(cam.id).encode(), b"frame": _jpeg_bytes()}
+    for i in range(8):
+        w = 40 + 10 * i  # посетитель приближается: 40 -> 110 px
+        visitor = _FakeFace(rng.normal(size=512).astype(np.float32), bbox=(1500, 300, 1500 + w, 300 + w))
+        guard = _FakeFace(guard_emb + 0.1 * rng.normal(size=512).astype(np.float32), bbox=(100, 100, 190, 190))
+        current["faces"] = [guard, visitor]
+        crossings.process_frame(f"{1000 + 200 * i}-0".encode(), entry)
+
+    from db.models import CrossingEvent
+    assert db_session.query(CrossingEvent).count() == 1  # только посетитель

@@ -32,6 +32,13 @@ TRACK_MAX_DISTANCE = env_float("TRACK_MAX_DISTANCE", 2.5)
 TRACK_SIMILARITY = env_float("TRACK_SIMILARITY", 0.4)
 TRACK_MIN_HITS = env_int("TRACK_MIN_HITS", 2)
 
+# Вход засчитывается, только когда лицо трека выросло хотя бы в
+# TRACK_MIN_GROWTH раз (самое крупное лицо трека / первое): посетитель идёт к
+# камере, и его лицо растёт. Охрана, которая стоит у ворот, и люди, уходящие
+# спиной (детектор иногда принимает затылок за лицо), не растут — и не
+# считаются. 1.0 — проверка выключена.
+TRACK_MIN_GROWTH = env_float("TRACK_MIN_GROWTH", 1.3)
+
 # Память недавних треков: человек, который долго стоит у камеры (охрана у
 # ворот), отворачивается и снова поворачивается — каждый раз новый трек.
 # Новый трек не считается, если его лица похожи (>= TRACK_MEMORY_SIMILARITY)
@@ -73,6 +80,8 @@ if FACE_DEVICE not in ("cpu", "gpu"):
     raise ValueError(f"FACE_DEVICE должен быть cpu или gpu, получено: {FACE_DEVICE!r}")
 if WORKER_ROLE not in ("primary", "overflow"):
     raise ValueError(f"WORKER_ROLE должен быть primary или overflow, получено: {WORKER_ROLE!r}")
+if TRACK_MIN_GROWTH < 1.0:
+    raise ValueError(f"TRACK_MIN_GROWTH должен быть >= 1.0, получено: {TRACK_MIN_GROWTH}")
 if TRACK_MIN_HITS < 1:
     raise ValueError(f"TRACK_MIN_HITS должен быть >= 1, получено: {TRACK_MIN_HITS}")
 if FACE_CPU_THREADS < 0:
