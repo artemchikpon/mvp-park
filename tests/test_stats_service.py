@@ -409,3 +409,33 @@ def test_reset_persons_nulls_person_id_on_existing_crossing_events(db_session):
 
 def test_reset_persons_returns_zero_when_table_already_empty(db_session):
     assert svc.reset_persons(db_session) == 0
+
+
+def test_reset_persons_before_deletes_only_older_faces(db_session):
+    """Ежедневный сброс воркера: удаляются лица, впервые замеченные раньше
+    момента сброса; события сегодняшних лиц сохраняют person_id."""
+    cam = _make_camera(db_session, direction="in")
+    old = _make_person(db_session)
+    new = _make_person(db_session, embedding=np.full(512, 1, np.float32))
+    old.first_seen = datetime(2026, 12, 10, 12, 0)
+    new.first_seen = datetime(2026, 12, 11, 8, 0)
+    db_session.commit()
+    old_event = _add_event(db_session, cam, utcnow(), person_id=old.id)
+    new_event = _add_event(db_session, cam, utcnow(), person_id=new.id)
+
+    deleted = svc.reset_persons(db_session, before=datetime(2026, 12, 10, 19, 0))
+
+    assert deleted == 1
+    assert [p.id for p in db_session.query(Person).all()] == [new.id]
+    db_session.refresh(old_event)
+    db_session.refresh(new_event)
+    assert old_event.person_id is None and new_event.person_id == new.id
+
+
+def test_reset_persons_before_is_idempotent(db_session):
+    p = _make_person(db_session)
+    p.first_seen = datetime(2026, 12, 10, 12, 0)
+    db_session.commit()
+    before = datetime(2026, 12, 10, 19, 0)
+    assert svc.reset_persons(db_session, before=before) == 1
+    assert svc.reset_persons(db_session, before=before) == 0  # повтор ничего не ломает

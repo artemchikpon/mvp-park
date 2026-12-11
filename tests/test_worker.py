@@ -256,11 +256,23 @@ def test_seconds_until_next_reset_is_within_24h_and_positive(db_session):
     assert 0 < seconds <= 24 * 3600
 
 
+def _person(db_session, first_seen, value=0):
+    p = Person(embedding=np.full(512, value, np.float32), age=30, gender=1, first_seen=first_seen)
+    db_session.add(p)
+    db_session.commit()
+    return p
+
+
+def _yesterday():
+    from datetime import timedelta
+    from core.timeutil import utcnow
+    return utcnow() - timedelta(days=1, hours=1)
+
+
 def test_run_persons_reset_once_clears_persons_table(db_session):
     svc.get_settings(db_session)
-    db_session.add(Person(embedding=np.full(512, 0, np.float32), age=30, gender=1))
-    db_session.add(Person(embedding=np.full(512, 1, np.float32), age=25, gender=0))
-    db_session.commit()
+    _person(db_session, _yesterday(), 0)
+    _person(db_session, _yesterday(), 1)
     assert db_session.query(Person).count() == 2
 
     persons_reset.run_once()
@@ -268,16 +280,60 @@ def test_run_persons_reset_once_clears_persons_table(db_session):
     assert db_session.query(Person).count() == 0
 
 
+def test_reset_keeps_faces_seen_after_last_reset(db_session):
+    """Сброс удаляет только лица, впервые замеченные до последней полуночи:
+    кого воркер видел сегодня, остаются в галерее."""
+    from core.timeutil import utcnow
+    svc.get_settings(db_session)
+    _person(db_session, _yesterday(), 0)
+    today = _person(db_session, utcnow(), 1)
+
+    persons_reset.run_once()
+
+    assert [p.id for p in db_session.query(Person).all()] == [today.id]
+
+
+def test_worker_start_catches_up_missed_reset(db_session, monkeypatch):
+    """Воркер был выключен в полночь: при запуске вчерашние лица удаляются
+    сразу, не дожидаясь следующей ночи."""
+    from core.timeutil import utcnow
+    svc.get_settings(db_session)
+    _person(db_session, _yesterday(), 0)
+    today = _person(db_session, utcnow(), 1)
+
+    class _Stop(Exception):
+        pass
+
+    def no_sleep(seconds):
+        raise _Stop  # дальше цикл ждал бы следующую полночь — выходим
+
+    monkeypatch.setattr(persons_reset.time, "sleep", no_sleep)
+    with pytest.raises(_Stop):
+        persons_reset.reset_loop()
+
+    assert [p.id for p in db_session.query(Person).all()] == [today.id]
+
+
+@pytest.mark.parametrize("hour,now,expected", [
+    (0, datetime(2026, 12, 11, 9, 0), datetime(2026, 12, 11, 0, 0)),
+    (0, datetime(2026, 12, 11, 0, 0), datetime(2026, 12, 11, 0, 0)),
+    (12, datetime(2026, 12, 11, 9, 0), datetime(2026, 12, 10, 12, 0)),
+    (12, datetime(2026, 12, 11, 15, 0), datetime(2026, 12, 11, 12, 0)),
+])
+def test_last_reset_moment(monkeypatch, hour, now, expected):
+    monkeypatch.setattr(persons_reset, "PERSONS_RESET_HOUR", hour)
+    monkeypatch.setattr(persons_reset, "PERSONS_RESET_MINUTE", 0)
+    assert persons_reset.last_reset_moment(now) == expected
+
+
 def test_run_persons_reset_once_is_a_noop_for_second_replica_same_day(db_session, fake_redis):
     """Вторая реплика воркера, проснувшаяся в ту же минуту, не должна ничего
     удалять повторно — лок в Redis уже занят первой репликой."""
     svc.get_settings(db_session)
-    db_session.add(Person(embedding=np.full(512, 0, np.float32), age=30, gender=1))
-    db_session.commit()
+    _person(db_session, _yesterday(), 0)
 
     persons_reset.run_once()  # "первая реплика" — реально чистит
-    db_session.add(Person(embedding=np.full(512, 2, np.float32), age=40, gender=1))
-    db_session.commit()
+    _person(db_session, _yesterday(), 2)  # будь лок свободен, это лицо удалилось бы
 
     persons_reset.run_once()  # "вторая реплика" — лок уже занят
 
@@ -290,7 +346,7 @@ def test_run_persons_reset_once_releases_lock_on_error(db_session, monkeypatch):
     снять — иначе таблица останется незачищенной до следующих суток."""
     svc.get_settings(db_session)
 
-    def _boom(session):
+    def _boom(session, before=None):
         raise RuntimeError("db is down")
 
     monkeypatch.setattr(persons_reset.stats_service, "reset_persons", _boom)
