@@ -3,7 +3,7 @@
 import socket
 import uuid
 
-from core.env import env_bool, env_int, env_str
+from core.env import env_bool, env_float, env_int, env_str
 
 # ── Чтение стрима кадров ─────────────────────────────────────────────────────
 BLOCK_MS = 2000      # сколько ждём новых сообщений в XREADGROUP
@@ -21,10 +21,20 @@ CLAIM_INTERVAL_S = 15
 CONSUMER_NAME = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
 
 # ── Подсчёт пересечений ──────────────────────────────────────────────────────
+# Один проход человека мимо камеры = один трек = один вход (см.
+# pipeline/tracking.py). Трек продолжается, если лицо в новом кадре:
+#   - появилось не позже TRACK_MAX_GAP_S секунд после прошлого кадра трека,
+#   - и находится в пределах TRACK_MAX_DISTANCE ширин лица от прошлого
+#     положения ИЛИ похоже на лица трека (сходство >= TRACK_SIMILARITY).
+# Вход засчитывается, когда лицо трека замечено в TRACK_MIN_HITS кадрах.
+TRACK_MAX_GAP_S = env_float("TRACK_MAX_GAP_S", 5.0)
+TRACK_MAX_DISTANCE = env_float("TRACK_MAX_DISTANCE", 2.5)
+TRACK_SIMILARITY = env_float("TRACK_SIMILARITY", 0.4)
+TRACK_MIN_HITS = env_int("TRACK_MIN_HITS", 2)
+
 # Сколько секунд не считаем повторно одного и того же человека на одной
-# и той же камере. Без этого человек, который несколько секунд находится
-# в кадре, даст десятки кадров с лицом -> десятки "пересечений" вместо одного.
-# Не путать с трекингом траектории: это просто анти-дублирующий cooldown.
+# и той же камере, если галерея persons узнала его в новом треке (например,
+# отошёл и вернулся в кадр).
 CROSSING_COOLDOWN_SECONDS = env_int("CROSSING_COOLDOWN_SECONDS", 60)
 
 CAMERA_RELOAD_INTERVAL = 30  # сек, как у producer
@@ -52,6 +62,8 @@ if FACE_DEVICE not in ("cpu", "gpu"):
     raise ValueError(f"FACE_DEVICE должен быть cpu или gpu, получено: {FACE_DEVICE!r}")
 if WORKER_ROLE not in ("primary", "overflow"):
     raise ValueError(f"WORKER_ROLE должен быть primary или overflow, получено: {WORKER_ROLE!r}")
+if TRACK_MIN_HITS < 1:
+    raise ValueError(f"TRACK_MIN_HITS должен быть >= 1, получено: {TRACK_MIN_HITS}")
 if FACE_CPU_THREADS < 0:
     raise ValueError(f"FACE_CPU_THREADS должен быть >= 0, получено: {FACE_CPU_THREADS}")
 

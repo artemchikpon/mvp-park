@@ -17,6 +17,8 @@ EMPLOYEE_ADD_RESULT_PREFIX = "employee_add_result"
 
 # worker: служебные ключи
 CROSSING_COOLDOWN_PREFIX = "crossing_cooldown"
+FACE_TRACKS_PREFIX = "face_tracks"            # треки лиц камеры (pipeline/tracking.py)
+FACE_TRACKS_LOCK_PREFIX = "face_tracks_lock"
 PERSONS_RESET_LOCK = "persons_reset_lock"
 
 

@@ -104,6 +104,8 @@ def test_worker_process_frame_records_stages(db_session, monkeypatch):
     class _Face:
         embedding = np.ones(512, dtype=np.float32)
         age, gender = 30, 1
+        bbox = np.array([10, 10, 90, 90], dtype=np.float32)
+        det_score = 0.9
 
     monkeypatch.setattr(crossings, "extract_faces", lambda frame: [_Face()])
     monkeypatch.setattr(crossings, "stats", perf.PerfStats("w"))
@@ -112,11 +114,14 @@ def test_worker_process_frame_records_stages(db_session, monkeypatch):
     monkeypatch.setattr(redis_conn, "r", fakeredis.FakeRedis())
 
     ok, buf = cv2.imencode(".jpg", np.zeros((4, 4, 3), np.uint8))
-    crossings.process_frame(b"1700000000000-0", {b"camera_id": str(cam.id).encode(), b"frame": buf.tobytes()})
+    entry = {b"camera_id": str(cam.id).encode(), b"frame": buf.tobytes()}
+    crossings.process_frame(b"1700000000000-0", entry)
+    crossings.process_frame(b"1700000000200-0", entry)  # трек подтверждён — вход
 
     line = crossings.stats.report()
-    for part in ("frames 1", "faces 1", "crossings 1", "new_persons 1",
-                 "decode", "model", "redis_cooldown", "db_event", "frame_total", "queue_wait"):
+    for part in ("frames 2", "faces 2", "tracks_new 1", "crossings 1", "new_persons 1",
+                 "decode", "model", "tracking", "redis_cooldown", "db_event", "frame_total",
+                 "queue_wait"):
         assert part in line, part
 
 

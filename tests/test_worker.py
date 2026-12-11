@@ -99,10 +99,12 @@ def test_reload_cameras_removes_deleted_cameras_from_cache(db_session):
 # ── process_frame: сквозной путь "кадр из Redis -> событие в БД" ──────────
 
 class _FakeFace:
-    def __init__(self, embedding, age=30, gender=1):
+    def __init__(self, embedding, age=30, gender=1, bbox=(100, 100, 180, 180), det_score=0.9):
         self.embedding = embedding
         self.age = age
         self.gender = gender
+        self.bbox = np.array(bbox, dtype=np.float32)
+        self.det_score = det_score
 
 
 def _jpeg_bytes():
@@ -144,11 +146,15 @@ def test_process_entry_records_crossing_for_new_visitor(db_session, monkeypatch)
         lambda emb, face: {"id": 1, "new": True, "age": 25, "gender": 1},
     )
 
-    crossings.process_frame(
-        b"1-1", {b"camera_id": str(cam.id).encode(), b"frame": _jpeg_bytes()}
-    )
-
+    entry = {b"camera_id": str(cam.id).encode(), b"frame": _jpeg_bytes()}
     from db.models import CrossingEvent
+
+    # Одно лицо в одном кадре ещё не вход: трек должен подтвердиться
+    # (TRACK_MIN_HITS = 2), иначе считались бы ложные срабатывания детектора.
+    crossings.process_frame(b"1000-0", entry)
+    assert db_session.query(CrossingEvent).count() == 0
+
+    crossings.process_frame(b"1200-0", entry)
     events = db_session.query(CrossingEvent).all()
     assert len(events) == 1
     assert events[0].camera_id == cam.id
@@ -168,9 +174,9 @@ def test_process_entry_skips_faces_identified_as_employee(db_session, monkeypatc
     monkeypatch.setattr(crossings, "extract_faces", lambda frame: [fake_face])
     monkeypatch.setattr(crossings.storage, "identify", lambda emb, face: None)
 
-    crossings.process_frame(
-        b"1-1", {b"camera_id": str(cam.id).encode(), b"frame": _jpeg_bytes()}
-    )
+    entry = {b"camera_id": str(cam.id).encode(), b"frame": _jpeg_bytes()}
+    for message_id in (b"1000-0", b"1200-0", b"1400-0"):
+        crossings.process_frame(message_id, entry)
 
     from db.models import CrossingEvent
     assert db_session.query(CrossingEvent).count() == 0
@@ -190,11 +196,47 @@ def test_process_entry_respects_cooldown_for_repeated_face(db_session, monkeypat
     )
 
     entry = {b"camera_id": str(cam.id).encode(), b"frame": _jpeg_bytes()}
-    crossings.process_frame(b"1-1", entry)
-    crossings.process_frame(b"1-2", entry)  # тот же человек, сразу же
+    # Первый проход: трек подтверждён -> вход.
+    crossings.process_frame(b"1000-0", entry)
+    crossings.process_frame(b"1200-0", entry)
+    # Через 10 с (трек уже закрыт) тот же человек снова в кадре: новый трек,
+    # но галерея узнала его (id 7) — cooldown 60 с, второй вход не считаем.
+    crossings.process_frame(b"11000-0", entry)
+    crossings.process_frame(b"11200-0", entry)
 
     from db.models import CrossingEvent
     assert db_session.query(CrossingEvent).count() == 1  # второй раз — cooldown
+
+
+def test_one_pass_through_many_frames_is_one_entry(db_session, monkeypatch):
+    """Главный сценарий трекинга: человек идёт мимо камеры, лицо в каждом
+    кадре выглядит по-разному (похожесть ниже порога галереи), но двигается
+    плавно — это один трек и один вход, а не вход на каждый кадр."""
+    cam = Camera(name="A", url="rtsp://a", direction="in")
+    db_session.add(cam)
+    db_session.commit()
+    camera_cache.reload_cameras()
+
+    rng = np.random.default_rng(0)
+    frames = [_FakeFace(rng.normal(size=512).astype(np.float32),
+                        bbox=(100 + 30 * i, 100, 180 + 30 * i, 180)) for i in range(10)]
+    current = {}
+    monkeypatch.setattr(crossings, "extract_faces", lambda frame: [current["face"]])
+    identified = []
+
+    def identify(emb, face):
+        identified.append(emb)
+        return {"id": len(identified), "new": True, "age": 25, "gender": 1}  # каждый раз "новый"
+    monkeypatch.setattr(crossings.storage, "identify", identify)
+
+    entry = {b"camera_id": str(cam.id).encode(), b"frame": _jpeg_bytes()}
+    for i, face in enumerate(frames):
+        current["face"] = face
+        crossings.process_frame(f"{1000 + 200 * i}-0".encode(), entry)
+
+    from db.models import CrossingEvent
+    assert db_session.query(CrossingEvent).count() == 1
+    assert len(identified) == 1  # в галерею ходили один раз на трек
 
 
 # ── ежедневный сброс persons (seconds_until_next_reset / run_once) ────────────────────────────────────────────────
